@@ -93,10 +93,62 @@ FreeInstructionTestCode(
 
 #endif
 
+#if defined(_M_ARM64) && !defined(_M_ARM64EC)
+static
+VOID
+TestPrfmLiteral(
+    _Inout_ UNITTEST_RESULT* TEST_PARAMETER_RESULT)
+{
+    enum { MiB = 1 << 20 };
+    static const struct
+    {
+        LONG Delta;
+        ULONG Expected;
+    } Cases[] = {
+        { -3 * MiB, 0xD503201F }, // NOP
+        { -MiB - 4, 0xD503201F },
+        { -MiB,     0xD8800008 }, // PRFM PLIL1KEEP, .-1048576
+        { MiB - 4,  0xD87FFFE8 }, // PRFM PLIL1KEEP, .+1048572
+        { MiB,      0xD503201F },
+        { 3 * MiB,  0xD503201F },
+    };
+    // A single data allocation makes the distances independent of ASLR.
+    PBYTE Buffer = VirtualAlloc(NULL, 6 * MiB + 2 * sizeof(ULONG), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    TEST_OK(Buffer != NULL);
+    if (Buffer == NULL)
+    {
+        return;
+    }
+
+    PBYTE Target = Buffer + 3 * MiB;
+    PULONG Src = (PULONG)Target + 1;
+    *Src = 0xD8FFFFE8; // PRFM PLIL1KEEP, .-4
+    for (ULONG i = 0; i < ARRAYSIZE(Cases); i++)
+    {
+        PULONG Dst = (PULONG)(Target - Cases[i].Delta);
+        LONG Extra = -1;
+        Dst[0] = Dst[1] = 0xCCCCCCCC;
+        if (SlimDetoursCopyInstruction(Dst, Src, NULL, &Extra) == Src + 1 &&
+            Extra == 0 && Dst[0] == Cases[i].Expected && Dst[1] == 0xCCCCCCCC)
+        {
+            TEST_RESULT(Pass);
+        } else
+        {
+            TEST_FAIL("Incorrect PRFM copy at delta %ld: word=%08lX extra=%ld", Cases[i].Delta, Dst[0], Extra);
+        }
+    }
+    TEST_OK(VirtualFree(Buffer, 0, MEM_RELEASE));
+}
+#endif
+
 TEST_FUNC(Instruction)
 {
     HRESULT hr;
     FN_INSTRUCTION *pfn1, *pfn2;
+
+#if defined(_M_ARM64) && !defined(_M_ARM64EC)
+    TestPrfmLiteral(TEST_PARAMETER_RESULT);
+#endif
 
 #if defined(_M_IX86) || (defined(_M_X64) && !defined(_M_ARM64EC))
     // Decode data only; these tests do not require AVX-512 or AVX10 hardware.
@@ -147,6 +199,12 @@ TEST_FUNC(Instruction)
         TEST_OK(RtlIsEcCode((ULONG64)pEcCode));
         TEST_OK(SlimDetoursCodeFromPointer(pEcCode) == pEcCode);
         TEST_OK(SlimDetoursCopyInstruction(NULL, pEcCode, NULL, NULL) == (PBYTE)pEcCode + sizeof(ULONG));
+
+        PULONG Prfm = (PULONG)pEcCode + 64;
+        LONG Extra = -1;
+        Prfm[0] = 0xD8800000; // PRFM PLDL1KEEP, .-1 MiB; out of reach when copied one word forward
+        TEST_OK(SlimDetoursCopyInstruction(Prfm + 1, Prfm, NULL, &Extra) == Prfm + 1);
+        TEST_OK(Prfm[1] == 0xD503201F && Extra == 0);
     }
 
     Status = AllocateInstructionTestCode(&pX64Code, FALSE);
