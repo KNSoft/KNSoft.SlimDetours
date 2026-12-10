@@ -96,7 +96,7 @@ FreeInstructionTestCode(
 #if defined(_M_ARM64) && !defined(_M_ARM64EC)
 static
 VOID
-TestPrfmLiteral(
+TestArm64PcRelativeCopies(
     _Inout_ UNITTEST_RESULT* TEST_PARAMETER_RESULT)
 {
     enum { MiB = 1 << 20 };
@@ -137,8 +137,19 @@ TestPrfmLiteral(
             TEST_FAIL("Incorrect PRFM copy at delta %ld: word=%08lX extra=%ld", Cases[i].Delta, Dst[0], Extra);
         }
     }
+    // ADR XZR, . expands here: the page offset is nonzero and must not be added to SP.
+    PULONG Dst = (PULONG)Buffer;
+    LONG Extra = -1;
+    *Src = 0x1000001F;
+    Dst[2] = 0xCCCCCCCC;
+    TEST_OK(SlimDetoursCopyInstruction(Dst, Src, NULL, &Extra) == Src + 1);
+    TEST_OK(Extra == 4 && Dst[0] == 0x9000181F && Dst[1] == 0xD503201F && Dst[2] == 0xCCCCCCCC);
+    *Src = 0x10000000; // ADR X0, . still expands to ADRP X0; ADD X0, X0, #4.
+    TEST_OK(SlimDetoursCopyInstruction(Dst, Src, NULL, &Extra) == Src + 1);
+    TEST_OK(Extra == 4 && Dst[0] == 0x90001800 && Dst[1] == 0x91001000);
     TEST_OK(VirtualFree(Buffer, 0, MEM_RELEASE));
 }
+
 #endif
 
 TEST_FUNC(Instruction)
@@ -147,7 +158,7 @@ TEST_FUNC(Instruction)
     FN_INSTRUCTION *pfn1, *pfn2;
 
 #if defined(_M_ARM64) && !defined(_M_ARM64EC)
-    TestPrfmLiteral(TEST_PARAMETER_RESULT);
+    TestArm64PcRelativeCopies(TEST_PARAMETER_RESULT);
 #endif
 
 #if defined(_M_IX86) || (defined(_M_X64) && !defined(_M_ARM64EC))
