@@ -270,6 +270,14 @@ detour_find_jmp_bounds_arm64(
     _Outptr_ PVOID* ppLower,
     _Outptr_ PVOID* ppUpper);
 
+#if defined(_M_ARM64) && !defined(_M_ARM64EC)
+_Success_(return)
+BOOL
+detour_get_writable_literal_offset_arm64(
+    _In_ PBYTE pbCode,
+    _Out_ PLONG pOffset);
+#endif
+
 BOOL
 detour_does_code_end_function_arm64(
     _In_ PBYTE pbCode);

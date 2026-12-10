@@ -302,6 +302,28 @@ detour_alloc_trampoline(
 
     PDETOUR_TRAMPOLINE pTrampoline = NULL;
 
+#if defined(_M_ARM64) && !defined(_M_ARM64EC)
+    PDETOUR_TRAMPOLINE pWideLo = pLo, pWideHi = pHi;
+    PDETOUR_REGION pSavedRegion = s_pRegion;
+    LONG offset;
+    BOOL fLiteralRange = detour_get_writable_literal_offset_arm64(pbTarget, &offset);
+    if (fLiteralRange)
+    {
+        const LONG64 center = (LONG64)(ULONG_PTR)pbTarget + offset;
+        // -1 MiB <= literal - relocated PC <= 1 MiB - 4.
+        const LONG64 lo = max((LONG64)(ULONG_PTR)pLo, center - ((1 << 20) - 4));
+        const LONG64 hi = min((LONG64)(ULONG_PTR)pHi, center + (1 << 20));
+        if (lo <= hi)
+        {
+            pLo = (PDETOUR_TRAMPOLINE)(ULONG_PTR)lo;
+            pHi = (PDETOUR_TRAMPOLINE)(ULONG_PTR)hi;
+        } else
+        {
+            fLiteralRange = FALSE;
+        }
+    }
+retry_range:
+#endif
     // Insure that there is a default region.
     if ((s_pRegion == NULL || s_pRegion->fEcCode != fEcCode) && s_pRegions != NULL)
     {
@@ -337,11 +359,29 @@ found_region:
 
     // We need to allocate a new region.
 
-    // Round pbTarget down to 64KB block.
-    // /RTCc RuntimeChecks breaks PtrToUlong.
-    pbTarget = pbTarget - (ULONG)((ULONG_PTR)pbTarget & 0xffff);
-
-    PVOID pbNewlyAllocated = detour_alloc_trampoline_allocate_new(pbTarget, pLo, pHi, fEcCode);
+    PVOID pbNewlyAllocated;
+#if defined(_M_ARM64) && !defined(_M_ARM64EC)
+    if (fLiteralRange)
+    {
+        // Keep the entire new region in range, not just its first byte.
+        pbNewlyAllocated = (ULONG_PTR)pHi - (ULONG_PTR)pLo >= DETOUR_REGION_SIZE ?
+            detour_alloc_region_from_lo((PBYTE)pLo, (PBYTE)pHi - DETOUR_REGION_SIZE + 1, fEcCode) : NULL;
+        if (pbNewlyAllocated == NULL)
+        {
+            pLo = pWideLo;
+            pHi = pWideHi;
+            s_pRegion = pSavedRegion;
+            fLiteralRange = FALSE;
+            goto retry_range;
+        }
+    } else
+#endif
+    {
+        // Round pbTarget down to 64KB block.
+        // /RTCc RuntimeChecks breaks PtrToUlong.
+        pbTarget = pbTarget - (ULONG)((ULONG_PTR)pbTarget & 0xffff);
+        pbNewlyAllocated = detour_alloc_trampoline_allocate_new(pbTarget, pLo, pHi, fEcCode);
+    }
     if (pbNewlyAllocated != NULL)
     {
         s_pRegion = (DETOUR_REGION*)pbNewlyAllocated;
