@@ -2887,8 +2887,15 @@ CopyLdrLiteral(
     BYTE* pTarget = pSource + LdrLit19_Imm(&decoded);
     LONG64 delta = pTarget - pDest;
 
-    // output as LDR
-    if (delta >= -(1 << 21) && delta < (1 << 21))
+    // PRFM (literal): Rt selects the hint, not a register. Drop the hint
+    // when its signed imm19 scaled by four cannot reach the original target.
+    if (decoded.s.FpNeon == 0 && decoded.s.Size == 3 &&
+        (delta < -(1 << 20) || delta >= (1 << 20)))
+    {
+        pDstInst = EmitInstruction(pDstInst, c_NOP);
+    }
+    // output as a literal load or an in-range prefetch
+    else if (delta >= -(1 << 21) && delta < (1 << 21))
     {
         pDstInst = EmitInstruction(pDstInst, LdrLit19_Assemble(decoded.s.Size, decoded.s.FpNeon, decoded.s.Rt, (LONG)delta));
     }
