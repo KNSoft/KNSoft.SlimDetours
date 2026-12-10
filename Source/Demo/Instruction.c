@@ -96,7 +96,7 @@ FreeInstructionTestCode(
 #if defined(_M_ARM64) && !defined(_M_ARM64EC)
 static
 VOID
-TestPrfmLiteral(
+TestArm64PcRelativeCopies(
     _Inout_ UNITTEST_RESULT* TEST_PARAMETER_RESULT)
 {
     enum { MiB = 1 << 20 };
@@ -137,7 +137,120 @@ TestPrfmLiteral(
             TEST_FAIL("Incorrect PRFM copy at delta %ld: word=%08lX extra=%ld", Cases[i].Delta, Dst[0], Extra);
         }
     }
+    // ADR XZR, . expands here: the page offset is nonzero and must not be added to SP.
+    PULONG Dst = (PULONG)Buffer;
+    LONG Extra = -1;
+    *Src = 0x1000001F;
+    Dst[2] = 0xCCCCCCCC;
+    TEST_OK(SlimDetoursCopyInstruction(Dst, Src, NULL, &Extra) == Src + 1);
+    TEST_OK(Extra == 4 && Dst[0] == 0x9000181F && Dst[1] == 0xD503201F && Dst[2] == 0xCCCCCCCC);
+    *Src = 0x10000000; // ADR X0, . still expands to ADRP X0; ADD X0, X0, #4.
+    TEST_OK(SlimDetoursCopyInstruction(Dst, Src, NULL, &Extra) == Src + 1);
+    TEST_OK(Extra == 4 && Dst[0] == 0x90001800 && Dst[1] == 0x91001000);
     TEST_OK(VirtualFree(Buffer, 0, MEM_RELEASE));
+}
+
+static
+VOID
+TestArm64LiteralGetter(
+    _Inout_ UNITTEST_RESULT* TEST_PARAMETER_RESULT,
+    _In_ ULONG Op,
+    _In_ BOOL AllowNear,
+    _In_ BOOL ReadOnly)
+{
+    enum { MiB = 1 << 20 };
+    const ULONG_PTR A = 7, B = 0x18000000BULL;
+    SYSTEM_INFO Info;
+    GetSystemInfo(&Info);
+    const ULONG Page = Info.dwPageSize;
+    PBYTE Arena = VirtualAlloc(NULL, 8 * MiB, MEM_RESERVE, PAGE_NOACCESS);
+    if (Arena == NULL)
+    {
+        TEST_FAIL("Could not reserve the literal test arena: %lu", GetLastError());
+        return;
+    }
+    PBYTE Center = Arena + 4 * MiB;
+    if (AllowNear)
+    {
+        // Keep only two pages in the middle; the surrounding space is free for the allocator.
+        if (!VirtualFree(Arena, 0, MEM_RELEASE))
+        {
+            TEST_FAIL("Could not release the test reservation: %lu", GetLastError());
+            return;
+        }
+        Arena = VirtualAlloc(Center, 2 * Page, MEM_RESERVE, PAGE_NOACCESS);
+        if (Arena == NULL)
+        {
+            TEST_FAIL("Could not reserve the getter and data pages: %lu", GetLastError());
+            return;
+        }
+    }
+    if (VirtualAlloc(Center, 2 * Page, MEM_COMMIT, PAGE_READWRITE) == NULL)
+    {
+        TEST_FAIL("Could not commit the getter and data pages: %lu", GetLastError());
+        goto Cleanup;
+    }
+
+    // Test both signs of the source immediate, with the literal load in the second word.
+    PULONG Code = (PULONG)(Op == 0x98000000 ? Center + Page : Center);
+    volatile ULONG_PTR* Slot = (volatile ULONG_PTR*)(Op == 0x98000000 ? Center : Center + Page);
+    const LONG Offset = (LONG)((PBYTE)Slot - (PBYTE)(Code + 1));
+    Code[0] = 0xD503201F; // NOP
+    Code[1] = Op | (((ULONG)(Offset / 4) & 0x7FFFF) << 5);
+    Code[2] = 0xD65F03C0; // RET X30
+    *Slot = A;
+    DWORD OldProtect;
+    if (!VirtualProtect(Code, Page, PAGE_EXECUTE_READ, &OldProtect) ||
+        !FlushInstructionCache(GetCurrentProcess(), Code, 3 * sizeof(ULONG)) ||
+        (ReadOnly && !VirtualProtect((PVOID)Slot, Page, PAGE_READONLY, &OldProtect)))
+    {
+        TEST_FAIL("Could not finalize the getter fixture: %lu", GetLastError());
+        goto Cleanup;
+    }
+
+    FN_INSTRUCTION* Getter = (FN_INSTRUCTION*)Code;
+    TEST_OK(Getter() == A);
+    HRESULT hr = SlimDetoursInlineHook(TRUE, (PVOID*)&Getter, Hooked_InstructionFunc);
+    if (FAILED(hr))
+    {
+        TEST_FAIL("Could not attach the literal getter: %08lX", hr);
+        goto Cleanup;
+    }
+    if (AllowNear && !ReadOnly)
+    {
+        PULONG Load = (PULONG)Getter + 1;
+        const LONG64 Delta = (LONG64)(ULONG_PTR)Slot - (LONG64)(ULONG_PTR)Load;
+        if (Delta >= -MiB && Delta < MiB && *Load == (Op | (((ULONG)(Delta / 4) & 0x7FFFF) << 5)))
+        {
+            *Slot = B;
+            const ULONG_PTR Expected = Op == 0x18000000 ? (ULONG)B :
+                                       Op == 0x98000000 ? (ULONG_PTR)(LONG64)(LONG)B : B;
+            const ULONG_PTR Observed = Getter();
+            if (Observed == Expected)
+            {
+                TEST_RESULT(Pass);
+            } else
+            {
+                TEST_FAIL("Getter op=%08lX returned %I64X, expected %I64X", Op, Observed, Expected);
+            }
+        } else
+        {
+            TEST_FAIL("Getter lost its literal load: op=%08lX delta=%I64d", Op, Delta);
+        }
+    } else
+    {
+        // The 8 MiB reservation excludes all reachable trampolines. Attach must still work.
+        TEST_OK(Getter() == A);
+    }
+    hr = SlimDetoursInlineHook(FALSE, (PVOID*)&Getter, Hooked_InstructionFunc);
+    TEST_OK(SUCCEEDED(hr));
+    if (FAILED(hr))
+    {
+        return; // The library may still reference this arena.
+    }
+    TEST_OK(Getter == (FN_INSTRUCTION*)Code);
+Cleanup:
+    TEST_OK(VirtualFree(Arena, 0, MEM_RELEASE));
 }
 #endif
 
@@ -147,7 +260,12 @@ TEST_FUNC(Instruction)
     FN_INSTRUCTION *pfn1, *pfn2;
 
 #if defined(_M_ARM64) && !defined(_M_ARM64EC)
-    TestPrfmLiteral(TEST_PARAMETER_RESULT);
+    TestArm64PcRelativeCopies(TEST_PARAMETER_RESULT);
+    TestArm64LiteralGetter(TEST_PARAMETER_RESULT, 0x18000000, TRUE, FALSE); // LDR W0
+    TestArm64LiteralGetter(TEST_PARAMETER_RESULT, 0x58000000, TRUE, FALSE); // LDR X0
+    TestArm64LiteralGetter(TEST_PARAMETER_RESULT, 0x98000000, TRUE, FALSE); // LDRSW X0
+    TestArm64LiteralGetter(TEST_PARAMETER_RESULT, 0x58000000, FALSE, FALSE);
+    TestArm64LiteralGetter(TEST_PARAMETER_RESULT, 0x58000000, FALSE, TRUE);
 #endif
 
 #if defined(_M_IX86) || (defined(_M_X64) && !defined(_M_ARM64EC))

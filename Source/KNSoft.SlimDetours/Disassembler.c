@@ -2693,10 +2693,9 @@ CopyAdr(
         else if (deltaPage >= -(1 << 20) && (deltaPage < (1 << 20)))
         {
             pDstInst = EmitInstruction(pDstInst, Adr19_AssembleAdrp(decoded.s.Rd, (LONG)deltaPage));
-            pDstInst = EmitInstruction(pDstInst, AddImm12_AssembleAdd64(decoded.s.Rd,
-                                                                        decoded.s.Rd,
-                                                                        ((ULONG)(ULONG_PTR)pTarget) & 0xfff,
-                                                                        0));
+            // ADR discards a write to XZR; ADD (immediate) would write SP.
+            pDstInst = EmitInstruction(pDstInst, decoded.s.Rd == 31 ? c_NOP :
+                AddImm12_AssembleAdd64(decoded.s.Rd, decoded.s.Rd, (ULONG)(ULONG_PTR)pTarget & 0xfff, 0));
         }
         // output as immediate move
         else
@@ -2873,6 +2872,62 @@ CopyTbz(
 
     return (BYTE)((BYTE*)pDstInst - pDest);
 }
+
+#if defined(_M_ARM64) && !defined(_M_ARM64EC)
+_Success_(return)
+BOOL
+detour_get_writable_literal_offset_arm64(
+    _In_ PBYTE pbCode,
+    _Out_ PLONG pOffset)
+{
+    PBYTE pbLiteral = NULL;
+    ULONG cbLiteral = 0;
+    LONG offset = 0;
+
+    // Do not probe a second code page just to choose an allocation preference.
+    if (((ULONG_PTR)pbCode & 3) != 0 || ((ULONG_PTR)pbCode & (PAGE_SIZE - 1)) > PAGE_SIZE - SIZE_OF_JMP)
+    {
+        return FALSE;
+    }
+    for (LONG i = 0; i < SIZE_OF_JMP; i += 4)
+    {
+        LdrLit19 inst = { .Assembled = GetInstruction(pbCode + i) };
+        if (inst.Assembled == 0xd65f03c0) // RET X30
+        {
+            break;
+        }
+        if (inst.Assembled == c_NOP || (inst.Assembled & 0x1f800000) == 0x11000000) // ADD/SUB (immediate)
+        {
+            continue;
+        }
+        if (cbLiteral != 0 || (inst.Assembled & 0x3f000000) != 0x18000000 || inst.s.Size == 3)
+        {
+            return FALSE;
+        }
+        offset = LdrLit19_Imm(&inst);
+        cbLiteral = inst.s.Size == 1 ? sizeof(ULONG64) : sizeof(ULONG);
+        if (i + offset < SIZE_OF_JMP && i + offset > -(LONG)cbLiteral)
+        {
+            return FALSE; // The load overlaps the instructions replaced by attach.
+        }
+        pbLiteral = (PBYTE)((ULONG_PTR)pbCode + i + offset);
+    }
+
+    MEMORY_BASIC_INFORMATION mbi;
+    if (cbLiteral == 0 ||
+        !NT_SUCCESS(NtQueryVirtualMemory(NtCurrentProcess(), pbLiteral, MemoryBasicInformation,
+                                         &mbi, sizeof(mbi), NULL)) ||
+        mbi.State != MEM_COMMIT || (mbi.Protect != PAGE_READWRITE && mbi.Protect != PAGE_WRITECOPY) ||
+        mbi.RegionSize < cbLiteral || (ULONG_PTR)pbLiteral - (ULONG_PTR)mbi.BaseAddress > mbi.RegionSize - cbLiteral)
+    {
+        return FALSE;
+    }
+    // All preceding words copy one-for-one, so the load's offset within the
+    // prologue cancels when computing the range of trampoline entry addresses.
+    *pOffset = offset;
+    return TRUE;
+}
+#endif
 
 static
 BYTE
