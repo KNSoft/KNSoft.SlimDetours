@@ -2693,10 +2693,9 @@ CopyAdr(
         else if (deltaPage >= -(1 << 20) && (deltaPage < (1 << 20)))
         {
             pDstInst = EmitInstruction(pDstInst, Adr19_AssembleAdrp(decoded.s.Rd, (LONG)deltaPage));
-            pDstInst = EmitInstruction(pDstInst, AddImm12_AssembleAdd64(decoded.s.Rd,
-                                                                        decoded.s.Rd,
-                                                                        ((ULONG)(ULONG_PTR)pTarget) & 0xfff,
-                                                                        0));
+            // ADR discards a write to XZR; ADD (immediate) would write SP.
+            pDstInst = EmitInstruction(pDstInst, decoded.s.Rd == 31 ? c_NOP :
+                AddImm12_AssembleAdd64(decoded.s.Rd, decoded.s.Rd, (ULONG)(ULONG_PTR)pTarget & 0xfff, 0));
         }
         // output as immediate move
         else
